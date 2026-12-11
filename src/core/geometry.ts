@@ -249,6 +249,12 @@ const assetOfSolid = (m: Manifold): MeshAsset => {
   return { positions, indices: Array.from(mesh.triVerts) };
 };
 
+/** The node as one plain mesh in its own local space (a group: solids united, holes cut). Null when empty. */
+export function nodeAsset(n: SceneNode, assets: DesignDoc['assets']): MeshAsset | null {
+  const s = solidOf(n, assets);
+  return s && !s.isEmpty() ? assetOfSolid(s) : null;
+}
+
 /** Union of many solids at once (much cheaper than adding them one by one). Inputs are not deleted. */
 export function unionSolids(list: Manifold[]): Manifold {
   return wasm.Manifold.union(list);
@@ -256,13 +262,50 @@ export function unionSolids(list: Manifold[]): Manifold {
 
 const CUT_EPS = 0.01;
 
+/** The side of an object a relief (letters, logo...) can sit on, in the object's own axes. */
+export type CutFace = 'top' | 'bottom' | 'front' | 'back' | 'left' | 'right';
+
+export const CUT_FACES: { id: CutFace; label: string; axis: 0 | 1 | 2 }[] = [
+  { id: 'top', label: 'Cima', axis: 2 },
+  { id: 'bottom', label: 'Baixo', axis: 2 },
+  { id: 'front', label: 'Frente', axis: 1 },
+  { id: 'back', label: 'Trás', axis: 1 },
+  { id: 'left', label: 'Esquerda', axis: 0 },
+  { id: 'right', label: 'Direita', axis: 0 },
+];
+
+/** Rotation that turns the chosen side to face +Z, so one set of cutting code serves every side. */
+function faceTurn(face: CutFace) {
+  const rows: Record<CutFace, number[]> = {
+    top: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+    bottom: [1, 0, 0, 0, -1, 0, 0, 0, -1],
+    right: [0, 0, -1, 0, 1, 0, 1, 0, 0],
+    left: [0, 0, 1, 0, 1, 0, -1, 0, 0],
+    back: [1, 0, 0, 0, 0, -1, 0, 1, 0],
+    front: [1, 0, 0, 0, 0, 1, 0, -1, 0],
+  };
+  const r = rows[face];
+  const m = new THREE.Matrix4().set(r[0], r[1], r[2], 0, r[3], r[4], r[5], 0, r[6], r[7], r[8], 0, 0, 0, 0, 1);
+  return { to: toMat4(m), back: toMat4(m.clone().invert()) };
+}
+
 /**
- * Height (local Z) where a relief starts: among the flat upward-facing levels of the
- * object (not its top or bottom), the one that cuts the most loose pieces (letters, logo...).
+ * Where a relief starts, seen from the chosen side: among the flat levels facing that side
+ * (not the very face nor the far end), the one that cuts the most loose pieces (letters, logo...).
+ * Positions are measured along the direction that side faces.
  */
-export function suggestCutHeight(n: SceneNode, assets: DesignDoc['assets']): { z: number | null; top: number; bottom: number } | null {
-  const s = solidOf(n, assets);
-  if (!s) return null;
+export function suggestCutHeight(n: SceneNode, assets: DesignDoc['assets'], face: CutFace = 'top'): { z: number | null; top: number; bottom: number; count: number; area: number } | null {
+  const whole = solidOf(n, assets);
+  if (!whole) return null;
+  const s = whole.transform(faceTurn(face).to);
+  try {
+    return suggestInTurned(s);
+  } finally {
+    s.delete();
+  }
+}
+
+function suggestInTurned(s: Manifold): { z: number | null; top: number; bottom: number; count: number; area: number } {
   const mesh = s.getMesh();
   const np = mesh.numProp;
   const P = mesh.vertProperties, T = mesh.triVerts;
@@ -301,7 +344,7 @@ export function suggestCutHeight(n: SceneNode, assets: DesignDoc['assets']): { z
     bottom.delete();
     if (!best || count > best.count || (count === best.count && l.area > best.area)) best = { z: l.z + CUT_EPS, count, area: l.area };
   }
-  return { z: best && best.count > 0 ? best.z : null, top: zmax, bottom: zmin };
+  return { z: best && best.count > 0 ? best.z : null, top: zmax, bottom: zmin, count: best?.count ?? 0, area: best?.area ?? 0 };
 }
 
 /**
@@ -309,20 +352,108 @@ export function suggestCutHeight(n: SceneNode, assets: DesignDoc['assets']): { z
  * pieces (letters, logo...). The first result is everything below; the pieces keep their place.
  * Null when nothing is above the plane.
  */
-export function splitAtHeight(n: SceneNode, assets: DesignDoc['assets'], z: number): { base: MeshAsset | null; pieces: MeshAsset[] } | null {
-  const s = solidOf(n, assets);
-  if (!s) return null;
+export function splitAtHeight(n: SceneNode, assets: DesignDoc['assets'], z: number, face: CutFace = 'top'): { base: MeshAsset | null; pieces: MeshAsset[] } | null {
+  const whole = solidOf(n, assets);
+  if (!whole) return null;
+  const { to, back } = faceTurn(face);
+  const s = whole.transform(to);
   const [top, bottom] = s.splitByPlane([0, 0, 1], z);
-  const parts = top.isEmpty() ? [] : top.decompose();
+  s.delete();
+  // Turn everything back to the object's own axes so the pieces stay where they were.
+  const parts = (top.isEmpty() ? [] : top.decompose()).map((m) => {
+    const r = m.transform(back);
+    m.delete();
+    return r;
+  });
   top.delete();
   const sorted = parts
     .map((m) => ({ m, x: m.boundingBox().min[0], y: m.boundingBox().min[1] }))
     .sort((p, q) => p.x - q.x || p.y - q.y);
   const pieces = sorted.map((p) => assetOfSolid(p.m));
-  const base = bottom.isEmpty() ? null : assetOfSolid(bottom);
+  const lower = bottom.isEmpty() ? null : bottom.transform(back);
+  const base = lower ? assetOfSolid(lower) : null;
   sorted.forEach((p) => p.m.delete());
+  lower?.delete();
   bottom.delete();
   return pieces.length ? { base, pieces } : null;
+}
+
+/** Area of the upward-facing flat triangles lying at height z (a flat top face seen from +Z). */
+function flatAreaAt(s: Manifold, z: number) {
+  const mesh = s.getMesh();
+  const np = mesh.numProp, P = mesh.vertProperties, T = mesh.triVerts;
+  let area = 0;
+  for (let t = 0; t < T.length; t += 3) {
+    const a = T[t] * np, b = T[t + 1] * np, c = T[t + 2] * np;
+    if (Math.abs(P[a + 2] - z) > 1e-3 || Math.abs(P[b + 2] - z) > 1e-3 || Math.abs(P[c + 2] - z) > 1e-3) continue;
+    const cross = (P[b] - P[a]) * (P[c + 1] - P[a + 1]) - (P[b + 1] - P[a + 1]) * (P[c] - P[a]);
+    if (cross > 0) area += cross / 2;
+  }
+  return area;
+}
+
+/** The side an axis direction points to. */
+function faceOfDirection(x: number, y: number, z: number): CutFace {
+  const ax = Math.abs(x), ay = Math.abs(y), az = Math.abs(z);
+  if (az >= ax && az >= ay) return z > 0 ? 'top' : 'bottom';
+  if (ay >= ax) return y > 0 ? 'back' : 'front';
+  return x > 0 ? 'right' : 'left';
+}
+
+/**
+ * Splits every flat outer face of a solid into its own thin part (a cube gives six faces and a core), so each
+ * face can have its own colour. Where two faces meet, the skins are cut along the 45° diagonal (like a picture
+ * frame): the outside of each face is then one single colour, with no strip of the neighbour's colour.
+ */
+export function splitFaces(n: SceneNode, assets: DesignDoc['assets'], skin = 1): { faces: { face: CutFace; asset: MeshAsset }[]; core: MeshAsset | null } | null {
+  const whole = solidOf(n, assets);
+  if (!whole) return null;
+  // Which sides have a real flat face with room for a skin.
+  const info = new Map<CutFace, { turned: Manifold; lo: number[]; hi: number[]; back: ReturnType<typeof faceTurn>['back'] }>();
+  for (const f of CUT_FACES) {
+    const { to, back } = faceTurn(f.id);
+    const turned = whole.transform(to);
+    const bb = turned.boundingBox();
+    if (bb.max[2] - bb.min[2] > skin * 2 + 0.01 && flatAreaAt(turned, bb.max[2]) >= 5) info.set(f.id, { turned, lo: bb.min, hi: bb.max, back });
+    else turned.delete();
+  }
+  const faces: { face: CutFace; asset: MeshAsset }[] = [];
+  const cutters: Manifold[] = [];
+  for (const [id, f] of info) {
+    // The neighbours at the four edges of this face: a skin is cut diagonally only against a neighbour that is peeled too.
+    const bk = f.back as unknown as number[];
+    const nb = (col: number, sign: number) => info.has(faceOfDirection(sign * bk[col * 4], sign * bk[col * 4 + 1], sign * bk[col * 4 + 2]));
+    const [x0, y0, z1] = [f.lo[0], f.lo[1], f.hi[2]];
+    const [x1, y1] = [f.hi[0], f.hi[1]];
+    const k = (has: boolean) => (has ? skin : 0);
+    const low = z1 - skin;
+    const frustum = wasm.Manifold.hull([
+      [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+      [x0 + k(nb(0, -1)), y0 + k(nb(1, -1)), low], [x1 - k(nb(0, 1)), y0 + k(nb(1, -1)), low],
+      [x1 - k(nb(0, 1)), y1 - k(nb(1, 1)), low], [x0 + k(nb(0, -1)), y1 - k(nb(1, 1)), low],
+    ]);
+    const wedge = f.turned.intersect(frustum);
+    if (!wedge.isEmpty()) {
+      const out = wedge.transform(f.back);
+      faces.push({ face: id, asset: assetOfSolid(out) });
+      out.delete();
+    }
+    cutters.push(frustum.transform(f.back));
+    wedge.delete();
+    frustum.delete();
+    f.turned.delete();
+  }
+  if (!faces.length) {
+    cutters.forEach((c) => c.delete());
+    return null;
+  }
+  const all = wasm.Manifold.union(cutters);
+  cutters.forEach((c) => c.delete());
+  const rest = whole.subtract(all);
+  all.delete();
+  const core = rest.isEmpty() ? null : assetOfSolid(rest);
+  rest.delete();
+  return { faces, core };
 }
 
 /** True when the 2D outline produces a non-empty region. */

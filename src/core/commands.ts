@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { store, uid, clone } from './store';
-import { splitAtHeight, decompose, localBox, nodeMatrix, resizedTransform, worldBounds } from './geometry';
+import { nodeAsset, splitAtHeight, splitFaces, type CutFace, decompose, localBox, nodeMatrix, resizedTransform, worldBounds } from './geometry';
 import { createNode } from './shapes';
 import { filaments } from './filaments';
 import { DEFAULT_FONT_ID, loadFont, textToPolygons } from './fonts';
@@ -85,6 +85,39 @@ export function duplicateSelection(offset: Vec3 = [0, 0, 0]) {
   store.select(copies.map((c) => c.id));
 }
 
+/** Most copies one grid may make at once (each is a full object: more would freeze the editor). */
+export const GRID_LIMIT = 400;
+
+/**
+ * Repeats the selection as a block in a grid of `cols` x `rows`, leaving `gapX` / `gapY` mm of free space
+ * between the copies (edge to edge). The selection stays at the corner; the copies go right (X) and back (Y).
+ * Returns how many copies were made.
+ */
+export function repeatGrid(cols: number, rows: number, gapX: number, gapY: number): number {
+  const src = store.selected.filter((n) => !n.hidden);
+  cols = Math.max(1, Math.floor(cols));
+  rows = Math.max(1, Math.floor(rows));
+  if (!src.length || cols * rows < 2 || cols * rows - 1 > GRID_LIMIT) return 0;
+  const box = boundsOf(src);
+  const size = box.getSize(new THREE.Vector3());
+  const stepX = size.x + gapX, stepY = size.y + gapY;
+  const copies: SceneNode[] = [];
+  for (let j = 0; j < rows; j++) {
+    for (let i = 0; i < cols; i++) {
+      if (!i && !j) continue;
+      for (const n of src) {
+        const c = reid(clone(n));
+        c.position = [c.position[0] + i * stepX, c.position[1] + j * stepY, c.position[2]];
+        c.locked = false;
+        copies.push(c);
+      }
+    }
+  }
+  store.commit((doc) => doc.nodes.push(...copies));
+  store.select([...src.map((n) => n.id), ...copies.map((c) => c.id)]);
+  return cols * rows - 1;
+}
+
 let clipboard: SceneNode[] = [];
 export const copySelection = () => (clipboard = clone(store.selected));
 export function paste() {
@@ -157,10 +190,10 @@ function boundsOf(nodes: SceneNode[]) {
  * Splits a solid mesh at a height: the base stays one object and every loose piece above
  * (letters, logo...) becomes its own object, in the same place, so each can have its own colour.
  */
-export function splitByHeight(id: string, z: number): number {
+export function splitByHeight(id: string, z: number, face: CutFace = 'top'): number {
   const n = store.find(id);
-  if (!n || n.locked || n.kind === 'group' || n.hole || n.params.part) return 0;
-  const r = splitAtHeight(n, store.doc.assets, z);
+  if (!n || n.locked || n.hole || n.params.part) return 0;
+  const r = splitAtHeight(n, store.doc.assets, z, face);
   if (!r) return 0;
   const made: SceneNode[] = [];
   const assets: Record<string, MeshAsset> = {};
@@ -168,7 +201,9 @@ export function splitByHeight(id: string, z: number): number {
     const asset = uid();
     assets[asset] = a;
     // Every piece is a plain mesh now, whatever the object was (box, cylinder, text...).
-    made.push({ ...clone(n), id: uid(), name, kind: 'mesh', params: { asset } });
+    const piece: SceneNode = { ...clone(n), id: uid(), name, kind: 'mesh', params: { asset } };
+    delete piece.children;
+    made.push(piece);
   };
   if (r.base) add(r.base, `${n.name} (base)`);
   r.pieces.forEach((p, i) => add(p, `${n.name} ${i + 1}`));
@@ -179,6 +214,36 @@ export function splitByHeight(id: string, z: number): number {
   });
   store.select(made.map((m) => m.id));
   return r.pieces.length;
+}
+
+const FACE_NAME: Record<CutFace, string> = { top: 'cima', bottom: 'baixo', front: 'frente', back: 'trás', left: 'esquerda', right: 'direita' };
+
+/** Splits every flat outer face of a solid into its own thin part (a cube: six faces and the core). Returns the number of faces. */
+export function splitIntoFaces(id: string): number {
+  const n = store.find(id);
+  if (!n || n.locked || n.hole || n.params.part) return 0;
+  const box = localBox(n, store.doc.assets);
+  const small = box ? Math.min(box.max.x - box.min.x, box.max.y - box.min.y, box.max.z - box.min.z) : 4;
+  const r = splitFaces(n, store.doc.assets, Math.min(1, small / 4));
+  if (!r) return 0;
+  const made: SceneNode[] = [];
+  const assets: Record<string, MeshAsset> = {};
+  const add = (a: MeshAsset, name: string) => {
+    const asset = uid();
+    assets[asset] = a;
+    const piece: SceneNode = { ...clone(n), id: uid(), name, kind: 'mesh', params: { asset } };
+    delete piece.children;
+    made.push(piece);
+  };
+  if (r.core) add(r.core, `${n.name} (miolo)`);
+  r.faces.forEach((f) => add(f.asset, `${n.name} (${FACE_NAME[f.face]})`));
+  store.commit((doc) => {
+    Object.assign(doc.assets, assets);
+    const at = doc.nodes.findIndex((x) => x.id === id);
+    doc.nodes.splice(at, 1, ...made);
+  });
+  store.select(made.map((m) => m.id));
+  return r.faces.length;
 }
 
 export function groupSelection() {
@@ -211,6 +276,45 @@ export function groupSelection() {
     doc.nodes.splice(Math.max(0, at), 0, group);
   });
   store.select([group.id]);
+}
+
+/**
+ * Turns each selected group into ONE solid mesh (solids united, holes cut away), keeping its place.
+ * The result can be painted by parts like any imported piece. Colours of different children become the group's colour.
+ */
+export function mergeGroups(): { merged: number; mixedColors: boolean } {
+  const groups = store.selected.filter((n) => n.kind === 'group' && !n.locked);
+  const made = new Map<string, MeshAsset>();
+  let mixed = false;
+  for (const g of groups) {
+    const a = nodeAsset(g, store.doc.assets);
+    if (!a) continue;
+    made.set(g.id, a);
+    const colors = new Set<string>();
+    const walk = (c: SceneNode) => (c.kind === 'group' ? (c.children ?? []).forEach(walk) : !c.hole && !c.hidden && colors.add(c.color.toLowerCase()));
+    walk(g);
+    if (colors.size > 1) mixed = true;
+  }
+  if (!made.size) return { merged: 0, mixedColors: false };
+  const assets: Record<string, MeshAsset> = {};
+  const ids = new Map<string, string>();
+  for (const [id, a] of made) {
+    const asset = uid();
+    assets[asset] = a;
+    ids.set(id, asset);
+  }
+  store.commit((doc) => {
+    Object.assign(doc.assets, assets);
+    for (const n of doc.nodes) {
+      const asset = ids.get(n.id);
+      if (!asset) continue;
+      n.kind = 'mesh';
+      n.params = { asset };
+      delete n.children;
+      n.hole = false;
+    }
+  });
+  return { merged: made.size, mixedColors: mixed };
 }
 
 export function ungroupSelection() {

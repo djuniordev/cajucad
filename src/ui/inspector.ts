@@ -2,7 +2,7 @@ import { store } from '../core/store';
 import { KIND_LABEL, PALETTE, shapeDef } from '../core/shapes';
 import * as cmd from '../core/commands';
 import { getFace, isFontAvailable, previewCss, DEFAULT_FONT_ID } from '../core/fonts';
-import { manifoldFromAsset, suggestCutHeight } from '../core/geometry';
+import { CUT_FACES, manifoldFromAsset, shapeKey, suggestCutHeight, type CutFace } from '../core/geometry';
 import type { Joint, JointKind, SceneNode } from '../core/types';
 import { el, esc, numberField, sliderRow, toast } from './dom';
 import { icon } from './icons';
@@ -187,39 +187,108 @@ export class Inspector {
     if (n.kind === 'mesh' && !this.isSolidMesh(n)) {
       frag.appendChild(el(`<div class="warn">Esta malha não é um sólido fechado (tem buracos ou faces soltas). Ela é exibida, mas não entra em furos, grupos nem na exportação STL.</div>`));
     }
-    if (n.kind !== 'group' && !n.hole && !isPart(n) && (n.kind !== 'mesh' || this.isSolidMesh(n))) frag.appendChild(this.paintParts(n));
+    if (!n.hole && !isPart(n) && (n.kind !== 'mesh' || this.isSolidMesh(n))) frag.appendChild(this.paintParts(n));
     frag.appendChild(this.actions(n));
     frag.appendChild(this.assembly(n));
     return wrapper;
   }
 
-  /** Cut height chosen per object for "Pintar por partes". */
+  /** Cut height chosen per object and side for "Pintar por partes". */
   private cutAt = new Map<string, number>();
+  /** Side of the object the relief is on, when the user picked one. */
+  private cutFace = new Map<string, CutFace>();
+  /** Objects whose "Ajustar à mão" area is open. */
+  private paintOpen = new Set<string>();
+  /** Side found automatically, per shape (so it is worked out once). */
+  private autoFace = new Map<string, CutFace>();
 
-  /** Splits a relief (letters, logo) from its base so each piece can get its own colour. */
+  /** The side with the most loose pieces to paint (letters, logo...); Cima when none or the mesh is huge. */
+  private detectFace(n: SceneNode): CutFace {
+    const key = shapeKey(n, store.doc.assets);
+    const hit = this.autoFace.get(key);
+    if (hit) return hit;
+    const asset = n.kind === 'mesh' ? store.doc.assets[String(n.params.asset)] : null;
+    let best: CutFace = 'top';
+    // Looking at six sides is skipped for very dense meshes: it would freeze the panel.
+    // A group of many pieces is just as heavy as a dense mesh.
+    const light = n.kind === 'group' ? (n.children?.length ?? 0) <= 30 : !asset || asset.indices.length / 3 < 150000;
+    if (light) {
+      let top = { count: 0, area: 0 };
+      for (const f of CUT_FACES) {
+        const r = suggestCutHeight(n, store.doc.assets, f.id);
+        if (r && r.z !== null && (r.count > top.count || (r.count === top.count && r.area > top.area))) {
+          top = r;
+          best = f.id;
+        }
+      }
+    }
+    this.autoFace.set(key, best);
+    return best;
+  }
+
+  /** Splits the relief (letters, logo, drawing) from its base by itself, so each part can get its own colour. */
   private paintParts(n: SceneNode) {
     const s = el(`<div class="section"><div class="section-title">Pintar por partes</div></div>`);
-    const sug = suggestCutHeight(n, store.doc.assets);
+    const face = this.cutFace.get(n.id) ?? this.detectFace(n);
+    const faceInfo = CUT_FACES.find((f) => f.id === face)!;
+    const sug = suggestCutHeight(n, store.doc.assets, face);
     if (!sug) return s;
-    const sz = n.scale[2] || 1;
+    const sz = Math.abs(n.scale[faceInfo.axis]) || 1;
     const height = sug.top - sug.bottom;
     const skin = Math.min(1, height / 4);
-    const cur = this.cutAt.get(n.id) ?? sug.z ?? sug.top - skin;
+    const cutKey = `${n.id}|${face}`;
+    // Without a relief to find, the outer skin of the chosen side is split off instead.
+    const cur = this.cutAt.get(cutKey) ?? sug.z ?? sug.top - skin;
+
+    const b = el<HTMLButtonElement>(`<button class="btn primary" style="width:100%">${icon('split', 16)}<span>Separar para pintar</span></button>`);
+    b.disabled = !!n.locked;
+    b.onclick = () => {
+      // With no relief to find (a plain cube...), every flat face becomes its own part.
+      if (sug.z === null && !this.cutAt.has(cutKey)) {
+        const faces = cmd.splitIntoFaces(n.id);
+        if (faces) return void toast(`${faces} face(s) separada(s), cada uma com 1 mm de espessura. Clique em uma face (ou arraste uma caixa) e escolha a cor.`, 'info', 7000);
+      }
+      const count = cmd.splitByHeight(n.id, cur, face);
+      if (!count) return toast('Não achei nada para separar nessa peça. Abra "Ajustar à mão" para escolher o lado e o corte.', 'error', 6000);
+      toast(sug.z !== null || this.cutAt.has(cutKey) ? `${count} parte(s) separada(s). Clique em cada uma (ou arraste uma caixa) e escolha a cor.` : 'Não achei letras ou desenhos soltos: separei a camada de fora da peça. Clique nela e escolha a cor.', 'info', 7000);
+    };
+    s.appendChild(b);
+    s.appendChild(el(`<div class="hint">Acha sozinho onde estão as letras, o logo ou o desenho e separa cada um em uma parte. Depois é só clicar na parte e escolher a cor.${n.kind !== 'mesh' ? ' A peça vira uma malha comum e, se for um grupo, as cores dos itens viram uma só (Ctrl Z desfaz).' : ''}</div>`));
+
+    // Manual controls, for when the automatic choice is not what you wanted.
+    const adv = el(`<details class="adv"><summary style="cursor:pointer;font-size:11.5px;color:var(--text-2);margin-top:8px">Ajustar à mão</summary></details>`);
+    adv.appendChild(el(`<div class="hint" style="margin-top:6px">${this.cutFace.has(n.id) ? 'Lado escolhido por você.' : 'Lado achado sozinho.'} Se o desenho está em outro lado, escolha:</div>`));
+    const faces = el(`<div class="joint-kinds"></div>`);
+    for (const f of CUT_FACES) {
+      const fb = el<HTMLButtonElement>(`<button class="btn ${f.id === face ? 'active' : ''}" data-tip="O desenho está no lado ${f.label.toLowerCase()} da peça">${f.label}</button>`);
+      fb.onclick = () => {
+        this.cutFace.set(n.id, f.id);
+        this.render();
+      };
+      faces.appendChild(fb);
+    }
+    adv.appendChild(faces);
+    const onlyFaces = el<HTMLButtonElement>(`<button class="btn soft" style="width:100%;margin-top:6px" data-tip="Separa cada face plana da peça em uma parte fina, para pintar face por face">Separar as faces</button>`);
+    onlyFaces.onclick = () => {
+      const k = cmd.splitIntoFaces(n.id);
+      toast(k ? `${k} face(s) separada(s). Clique em uma face e escolha a cor.` : 'Essa peça não tem faces planas para separar.', k ? 'info' : 'error', 6000);
+    };
+    adv.appendChild(onlyFaces);
     const set = (z: number) => {
-      this.cutAt.set(n.id, z);
+      this.cutAt.set(cutKey, z);
       this.render();
     };
     const presets = el(`<div class="joint-kinds"></div>`);
     const relief = el<HTMLButtonElement>(`<button class="btn ${sug.z !== null && Math.abs(cur - sug.z) < 0.005 ? 'active' : ''}" data-tip="Letras, logos e desenhos em relevo">Relevo</button>`);
     relief.disabled = sug.z === null;
     relief.onclick = () => set(sug.z!);
-    const top = el<HTMLButtonElement>(`<button class="btn ${Math.abs(cur - (sug.top - skin)) < 0.005 ? 'active' : ''}" data-tip="Só a superfície de cima, com ${String(skin).replace('.', ',')} mm de espessura">Camada de cima</button>`);
+    const top = el<HTMLButtonElement>(`<button class="btn ${Math.abs(cur - (sug.top - skin)) < 0.005 ? 'active' : ''}" data-tip="Só a superfície desse lado, com ${String(skin).replace('.', ',')} mm de espessura">Camada da face</button>`);
     top.onclick = () => set(sug.top - skin);
     presets.append(relief, top);
-    s.appendChild(presets);
-    s.appendChild(
+    adv.appendChild(presets);
+    adv.appendChild(
       this.keyed('cut-z', sliderRow({
-        label: 'Altura do corte',
+        label: face === 'top' || face === 'bottom' ? 'Altura do corte' : 'Profundidade do corte',
         value: cur * sz,
         min: sug.bottom * sz,
         max: Math.max(sug.top * sz, cur * sz),
@@ -228,15 +297,9 @@ export class Inspector {
         onCommit: (v) => set(v / sz),
       })),
     );
-    const b = el<HTMLButtonElement>(`<button class="btn soft" style="width:100%">${icon('split', 16)}<span>Separar em partes</span></button>`);
-    b.disabled = !!n.locked;
-    b.onclick = () => {
-      const count = cmd.splitByHeight(n.id, cur);
-      if (!count) return toast('Nada acima dessa altura para separar.', 'error');
-      toast(count === 1 ? 'Camada separada. Clique nela para pintar.' : `${count} partes separadas. Clique em cada uma (ou arraste uma caixa) para pintar; Agrupar (Ctrl G) mantém tudo junto ao mover.`, 'info', 6000);
-    };
-    s.appendChild(b);
-    s.appendChild(el(`<div class="hint">Corta na altura marcada: a base fica de um lado e o que está acima vira uma parte para cada letra ou desenho (ou uma camada só), no mesmo lugar. Cada uma aceita a sua cor.${n.kind !== 'mesh' ? ' A peça vira uma malha comum (Ctrl Z desfaz).' : ''}</div>`));
+    if (this.paintOpen.has(n.id)) adv.setAttribute('open', '');
+    adv.addEventListener('toggle', () => (adv as HTMLDetailsElement).open ? this.paintOpen.add(n.id) : this.paintOpen.delete(n.id));
+    s.appendChild(adv);
     return s;
   }
 
@@ -490,7 +553,15 @@ export class Inspector {
         (row.lastElementChild as HTMLElement).dataset.tip = 'Esta cópia passa a ser uma peça independente';
       }
     }
-    if (n.kind === 'group') add('ungroup', 'Desagrupar', () => cmd.ungroupSelection(), true);
+    if (n.kind === 'group') {
+      add('ungroup', 'Desagrupar', () => cmd.ungroupSelection(), true);
+      add('group', 'Unir', () => {
+        const r = cmd.mergeGroups();
+        if (!r.merged) return toast('Não deu para unir: o grupo está vazio.', 'error');
+        toast(r.mixedColors ? 'Grupo unido em uma peça só. As cores viraram uma só: use "Pintar por partes" para separar e pintar de novo.' : 'Grupo unido em uma peça só. Agora dá para pintar por partes. Ctrl Z desfaz.', 'info', 6000);
+      });
+      (row.lastElementChild as HTMLElement).dataset.tip = 'Funde o grupo em uma peça só, para poder pintar por partes';
+    }
     add('copy', 'Duplicar', () => cmd.duplicateSelection([10, 10, 0]));
     add('drop', 'Soltar', () => cmd.dropToPlane());
     const mir = el(`<div class="row" style="margin-top:6px"><span style="font-size:11.5px;color:var(--text-2);flex:1">Espelhar</span></div>`);

@@ -15,7 +15,7 @@ import { Viewport, type GizmoMode } from './view/viewport';
 import { Inspector } from './ui/inspector';
 import { setSnapViewport } from './ui/snapMode';
 import { assemblyMenu, setAssemblyViewport } from './ui/assemblyTools';
-import { el, esc, showMenu, toast, closeMenu, type MenuItem } from './ui/dom';
+import { el, esc, numberField, showMenu, toast, closeMenu, type MenuItem } from './ui/dom';
 import { brandLogo, icon, shapeIcon } from './ui/icons';
 import { initUpdateBanner } from './ui/updateBanner';
 import { editPart, isPart, newPart } from './part/actions';
@@ -70,6 +70,7 @@ const topbar = el(`
       <button class="btn icon-only" data-act="hole" data-tip="Furo / sólido (H)">${icon('hole')}</button>
       <button class="btn icon-only" data-act="align" data-tip="Alinhar">${icon('align')}</button>
       <button class="btn icon-only" data-act="mirror" data-tip="Espelhar">${icon('mirror')}</button>
+      <button class="btn icon-only" data-act="grid" data-tip="Repetir em grade: faz várias cópias alinhadas, com o espaço que você definir">${icon('pattern')}</button>
       <button class="btn" data-act="assembly" data-tip="Montagem: vista explodida, lista de peças e centro de massa">${icon('layers')}<span class="lbl">Montagem</span></button>
     </div>
     <div class="spacer"></div>
@@ -233,7 +234,7 @@ function refreshChrome() {
   const sel = store.selected;
   $<HTMLButtonElement>('[data-act=group]', topbar).disabled = sel.length < 2;
   $<HTMLButtonElement>('[data-act=ungroup]', topbar).disabled = !sel.some((n) => n.kind === 'group');
-  for (const a of ['hole', 'mirror']) $<HTMLButtonElement>(`[data-act=${a}]`, topbar).disabled = !sel.length;
+  for (const a of ['hole', 'mirror', 'grid']) $<HTMLButtonElement>(`[data-act=${a}]`, topbar).disabled = !sel.length;
   $<HTMLButtonElement>('[data-act=align]', topbar).disabled = sel.length < 2;
   $<HTMLSelectElement>('[data-set=snap]', snapbar).value = String(settings.snap);
   $<HTMLSelectElement>('[data-set=snapAngle]', snapbar).value = String(settings.snapAngle);
@@ -277,6 +278,36 @@ function alignMenu(anchor: HTMLElement) {
     }),
   );
   showMenu([{ heading: 'Alinhar seleção' }, { custom: g }], anchor);
+}
+
+/** Menu that repeats the selection in a grid with the free space the user types. */
+function gridMenu(anchor: HTMLElement) {
+  const v = { cols: 4, rows: 3, gapX: 5, gapY: 5 };
+  const box = el(`<div style="display:grid;gap:8px;padding:6px 8px;min-width:230px"></div>`);
+  const info = el(`<div class="hint" style="margin:0"></div>`);
+  const refresh = () => {
+    const total = v.cols * v.rows;
+    info.textContent = total > cmd.GRID_LIMIT + 1 ? `Máximo de ${cmd.GRID_LIMIT + 1} peças por vez.` : `Fica com ${total} peça(s) no total (${total - 1} cópia(s) novas).`;
+    go.disabled = total < 2 || total > cmd.GRID_LIMIT + 1;
+  };
+  const field = (label: string, key: keyof typeof v, unit: string, min: number, int: boolean) =>
+    numberField({ label, value: v[key], min, unit, digits: int ? 0 : 2, onCommit: (x) => { v[key] = int ? Math.round(x) : x; refresh(); } });
+  const go = el<HTMLButtonElement>(`<button class="btn primary" style="width:100%">Criar cópias</button>`);
+  box.append(
+    field('Colunas (→ X)', 'cols', '', 1, true),
+    field('Linhas (↑ Y)', 'rows', '', 1, true),
+    field('Espaço entre colunas', 'gapX', 'mm', 0, false),
+    field('Espaço entre linhas', 'gapY', 'mm', 0, false),
+    info,
+    go,
+  );
+  go.onclick = () => {
+    closeMenu();
+    const n = cmd.repeatGrid(v.cols, v.rows, v.gapX, v.gapY);
+    if (n) toast(`${n} cópia(s) criada(s). Ctrl Z desfaz.`, 'info', 4000);
+  };
+  showMenu([{ heading: 'Repetir em grade' }, { custom: box }], anchor);
+  refresh();
 }
 
 const mirrorItems = (): MenuItem[] => [
@@ -365,6 +396,7 @@ topbar.addEventListener('click', (e) => {
     case 'hole': return cmd.toggleHole();
     case 'align': return alignMenu(b);
     case 'mirror': return showMenu(mirrorItems(), b);
+    case 'grid': return gridMenu(b);
     case 'assembly': return assemblyMenu(b);
     case 'sketch': return newPart(viewTarget(), 'XY');
     case 'import': return fileInput.click();
